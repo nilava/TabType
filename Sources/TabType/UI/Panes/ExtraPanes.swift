@@ -7,6 +7,7 @@ import Combine
 struct ContextPane: View {
     @EnvironmentObject var settings: AppSettings
     @State private var screenPermission = false
+    @ObservedObject private var provider = ScreenContextProvider.shared
     private let permissionPoll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -15,6 +16,12 @@ struct ContextPane: View {
                 Toggle("Read on-screen context", isOn: $settings.useScreenContext)
                 Text("Reads the focused app's eligible window. Supported conversations can use Accessibility; screenshots require Screen Recording permission.")
                     .font(.caption).foregroundStyle(.secondary)
+                if settings.useScreenContext {
+                    LabeledContent("Last context check") {
+                        Text(provider.sourceStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button("Retry in Next Field") { provider.resetRecognition() }
+                }
                 Toggle("Use screenshots to improve suggestion appearance", isOn: $settings.useScreenshotAppearance)
                 Text("Samples the color around the caret so ghost text blends with the field's real text. May occasionally show a Screen Recording indicator in the menu bar.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -62,7 +69,7 @@ struct TextToolsPane: View {
                         .foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
                 }
                 .disabled(!settings.alternativesAfterDelay && !settings.synonymsAfterDelay)
-                Text("Both are always available on the word-alternatives shortcut; these make them appear on their own.")
+                Text("Press a displayed number to choose a word, or Escape to close. Use the Word alternatives shortcut for more choices or to replace a selection of up to three words.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Autocorrect") {

@@ -32,7 +32,8 @@ final class SettingsIsolationTests: XCTestCase {
         _ = NSApplication.shared
         let delegate = AppDelegate()
         var firstWindow: NSWindow?
-        let sections: [SettingsView.Section] = [.setup, .general, .engine, .context, .personalization, .about]
+        let sections: [SettingsView.Section] = [.setup, .general, .engine, .context, .personalization, .textTools,
+                                                .advanced, .statistics, .about]
         for _ in 0..<2 {
             for section in sections {
                 SettingsNavigator.shared.pendingSection = section

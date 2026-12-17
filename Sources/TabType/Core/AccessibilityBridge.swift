@@ -227,12 +227,17 @@ enum AccessibilityBridge {
     }
 
     static func caretOffset(of element: AXUIElement) -> Int? {
+        selectedRange(of: element)?.location
+    }
+
+    static func selectedRange(of element: AXUIElement) -> NSRange? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value)
-        guard err == .success, let value else { return nil }
+        guard err == .success, let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
-        return range.location
+        guard range.location >= 0, range.length >= 0 else { return nil }
+        return NSRange(location: range.location, length: range.length)
     }
 
     /// Whether there's text after the caret (rough proxy for "mid-line": the caret

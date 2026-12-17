@@ -21,6 +21,12 @@ Requires Apple Silicon and macOS 14 or later. Drag `KeyTypist.app` into Applicat
 
 Screen/clipboard context, screenshot appearance capture, learning, encrypted iCloud Drive sync and launch at login are available in Settings. Context, learning and sync are off by default and require local opt-in. Screen Recording is required for screenshots; eligible accessible conversation text can work without it. KeyTypist checks its signed update feed daily and offers in-app installation; use About → Check for Updates for a manual check. KeyTypist was formerly KeyWeave; KeyWeave builds (2.4.0 and earlier) need a manual install of KeyTypist, which starts with new settings and permissions and does not import KeyWeave data. Complete Cotypist Pro/Labs parity is unfinished.
 
+## Word choices
+
+Press **⌃⌥Space** to ask for alternatives, or select up to three words first to suggest replacements. Press a displayed number to choose a word. For example, at `Hello wor`, choosing **1 world** inserts only `ld`. Escape closes the list.
+
+In **Settings → Text Tools**, you can turn on alternatives after a pause and synonyms for a selected word independently. Both start off. KeyTypist needs a readable field and a stable caret or selection. If no choice fits, the automatic list stays closed. **Settings → Advanced → Word choices** shows local counts and wait times for this session.
+
 ## Develop
 
 ```sh

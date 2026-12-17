@@ -71,6 +71,16 @@ final class ScreenContextProvider: ObservableObject {
     private let focusedTarget: () -> WindowCaptureTarget?
     private var captureGeneration = UUID()
     private var captureTask: Task<Void, Never>?
+    private var recovery = OCRRecovery()
+    private var recognitionRan = false
+    @Published private(set) var sourceStatus = "Waiting for an eligible text field."
+
+    /// Settings is frontmost when clicked. Retry in the next eligible field.
+    func resetRecognition() {
+        recovery = OCRRecovery()
+        lastCaptureStarted = .distantPast
+        sourceStatus = "Ready to retry in the next eligible field."
+    }
 
     init(platform: PlatformOperations = PlatformOperations(),
          contextEnabled: @escaping () -> Bool = { AppSettings.shared.useScreenContext },
@@ -89,6 +99,8 @@ final class ScreenContextProvider: ObservableObject {
         captureTask = nil
         capturing = false
         history.removeAll()
+        recovery = OCRRecovery()
+        sourceStatus = "Waiting for an eligible text field."
         lastCaptureStarted = .distantPast
     }
 
@@ -178,14 +190,36 @@ final class ScreenContextProvider: ObservableObject {
         }
 
         let generation = captureGeneration
+        recognitionRan = false
+        let canRead = screenRecordingAllowed && recovery.canAttempt(at: Date())
+        if !screenRecordingAllowed {
+            sourceStatus = "Screen Recording is off. Eligible conversations can use Accessibility."
+        } else if !canRead {
+            sourceStatus = "Text recognition paused after repeated errors. Retrying in a minute."
+        }
         captureTask = Task.detached(priority: .utility) {
             let reading = await ContextSourceReader.read(
-                screenRecordingAllowed: screenRecordingAllowed,
+                screenRecordingAllowed: canRead,
                 accessibilityEligible: windowBox != nil,
                 ocr: {
                     await ScreenContextProvider.captureFocusedWindow(
                         pid: frontPid, fieldText: fieldText, cropMode: cropMode, caretRect: caretRect,
-                        windowFrame: windowFrame, fieldFrame: ocrField)
+                        windowFrame: windowFrame, fieldFrame: ocrField, onRecognition: { result in
+                            guard self.captureGeneration == generation, self.contextEnabled(),
+                                  self.focusedTarget() == target else { return }
+                            self.recognitionRan = true
+                            self.recovery.record(result, now: Date())
+                            switch result {
+                            case .failed:
+                                self.sourceStatus = self.recovery.canAttempt(at: Date())
+                                    ? "Text recognition failed. Using typed text."
+                                    : "Text recognition paused after repeated errors. Retrying in a minute."
+                            case .empty:
+                                self.sourceStatus = "No surrounding text was found."
+                            case .text(_, let fast):
+                                self.sourceStatus = fast ? "Read text with fast recognition." : "Read text with screen recognition."
+                            }
+                        })
                 },
                 accessibility: {
                     guard !Task.isCancelled,
@@ -203,9 +237,11 @@ final class ScreenContextProvider: ObservableObject {
                 guard !Task.isCancelled, self.contextEnabled(),
                       self.focusedTarget() == target else { return }
                 if let reading {
+                    if reading.source == .accessibility { self.sourceStatus = "Read the conversation with Accessibility." }
                     self.append(app: reading.app, bundleId: reading.bundleId, text: reading.text,
                                 windowTitle: frontTitle, host: frontHost, target: target, source: reading.source.rawValue)
                 } else {
+                    if canRead && !self.recognitionRan { self.sourceStatus = "No readable window was available." }
                     Log.shared.debug("screen memory: no usable OCR or accessible conversation text this round")
                 }
             }
@@ -316,6 +352,7 @@ final class ScreenContextProvider: ObservableObject {
     nonisolated static func captureFocusedWindow(
         pid: pid_t?, fieldText: String, cropMode: AppSettings.ScreenCropMode, caretRect: CGRect?, windowFrame: CGRect?,
         fieldFrame: CGRect? = nil,
+        onRecognition: @escaping @MainActor @Sendable (OCRRecovery.Result) -> Void = { _ in },
         capture: (@Sendable () async -> (String, String, String)?)? = nil,
         consent: @escaping @MainActor @Sendable () -> Bool = { AppSettings.shared.useScreenContext },
         currentTarget: @escaping @MainActor @Sendable () -> WindowCaptureTarget? = { WindowCaptureTarget.current(forContext: true) },
@@ -334,7 +371,8 @@ final class ScreenContextProvider: ObservableObject {
         if let capture { result = await capture() }
         else {
             result = await captureFocusedWindowImpl(target: target, fieldText: fieldText, cropMode: cropMode,
-                                                   caretRect: caretRect, fieldFrame: fieldFrame, isCurrent: isCurrent)
+                                                   caretRect: caretRect, fieldFrame: fieldFrame,
+                                                   onRecognition: onRecognition, isCurrent: isCurrent)
         }
         guard !Task.isCancelled,
               await MainActor.run(body: { consent() && currentTarget() == target && currentGeneration() == generation }),
@@ -344,7 +382,8 @@ final class ScreenContextProvider: ObservableObject {
 
     nonisolated private static func captureFocusedWindowImpl(
         target: WindowCaptureTarget, fieldText: String, cropMode: AppSettings.ScreenCropMode, caretRect: CGRect?,
-        fieldFrame: CGRect?, isCurrent: @Sendable () async -> Bool
+        fieldFrame: CGRect?, onRecognition: @escaping @MainActor @Sendable (OCRRecovery.Result) -> Void,
+        isCurrent: @Sendable () async -> Bool
     ) async -> (String, String, String)? {
         guard CGPreflightScreenCaptureAccess(), !Task.isCancelled, await isCurrent() else { return nil }
         do {
@@ -375,6 +414,16 @@ final class ScreenContextProvider: ObservableObject {
                 contentFilter: filter, configuration: config) else { return nil }
             guard !Task.isCancelled, await isCurrent() else { return nil }
             
+            func recognize(_ image: CGImage, mode: AppSettings.ScreenCropMode, x: CGFloat? = nil) async -> String? {
+                let result = OCRRecovery.recognize { fast in
+                    try ocr(image, excluding: fieldText, cropMode: mode, caretNormX: x, fast: fast)
+                }
+                guard !Task.isCancelled, await isCurrent() else { return nil }
+                await onRecognition(result)
+                guard case let .text(text, _) = result else { return nil }
+                return text
+            }
+
             // Caret cropping: keep only the vertical band around the caret's line.
             // Crop the height ONLY — text flows horizontally, so a horizontal pixel
             // crop slices through glyphs and OCRs mid-word fragments ("goDB Atlas
@@ -397,7 +446,7 @@ final class ScreenContextProvider: ObservableObject {
                                   width: (right - left) * scaleX, height: height * scaleY)
                 if height >= 20, right - left >= 60, let cropped = image.cropping(to: rect.integral) {
                     image = cropped
-                    guard let text = ocr(image, excluding: fieldText, cropMode: .caretCropped) else { return nil }
+                    guard let text = await recognize(image, mode: .caretCropped) else { return nil }
                     let app = window.owningApplication?.applicationName ?? "Window"
                     let bid = window.owningApplication?.bundleIdentifier ?? ""
                     return (app, bid, text)
@@ -420,7 +469,7 @@ final class ScreenContextProvider: ObservableObject {
                 caretNormX = min(max((caret.midX - window.frame.minX) / window.frame.width, 0), 1)
             }
 
-            guard let text = ocr(image, excluding: fieldText, cropMode: cropMode, caretNormX: caretNormX) else { return nil }
+            guard let text = await recognize(image, mode: cropMode, x: caretNormX) else { return nil }
             let app = window.owningApplication?.applicationName ?? "Window"
             let bid = window.owningApplication?.bundleIdentifier ?? ""
             return (app, bid, text)
@@ -432,18 +481,14 @@ final class ScreenContextProvider: ObservableObject {
 
     nonisolated private static func ocr(_ image: CGImage, excluding fieldText: String = "",
                                         cropMode: AppSettings.ScreenCropMode,
-                                        caretNormX: CGFloat? = nil) -> String? {
+                                        caretNormX: CGFloat? = nil, fast: Bool) throws -> String? {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
+        request.recognitionLevel = fast ? .fast : .accurate
+        request.usesLanguageCorrection = !fast
+        request.automaticallyDetectsLanguage = !fast
         request.minimumTextHeight = 0.004
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return nil
-        }
+        try handler.perform([request])
         guard var observations = request.results else { return nil }
 
         // Caret-column filter: keep only observations whose horizontal span contains

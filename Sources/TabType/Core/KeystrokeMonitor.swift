@@ -32,7 +32,7 @@ final class KeystrokeMonitor {
 
     /// Keys acted on through system hotkeys (`HotKeyCenter`) — the tap leaves
     /// them alone entirely.
-    var isHotKey: ((_ keyCode: Int64, _ flags: CGEventFlags) -> Bool)?
+    var isHotKey: ((_ keyCode: Int64, _ flags: CGEventFlags, _ timestamp: UInt64) -> Bool)?
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -95,7 +95,7 @@ final class KeystrokeMonitor {
         let flags = event.flags
 
         // Shortcuts are hotkeys now; the tap only observes the rest.
-        if isHotKey?(keyCode, flags) == true { return Unmanaged.passUnretained(event) }
+        if isHotKey?(keyCode, flags, event.timestamp) == true { return Unmanaged.passUnretained(event) }
         // Navigation and other control keys: observed (they clear a suggestion,
         // remember a sent message…), never consumed.
         if (handleControlKey?(keyCode, flags) ?? .notControl) != .notControl {

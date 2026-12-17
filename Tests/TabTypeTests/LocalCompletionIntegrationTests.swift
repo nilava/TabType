@@ -42,7 +42,11 @@ final class LocalCompletionIntegrationTests: XCTestCase {
         let engine = LlamaEngine(models: models)
         let completion = await engine.complete(.init(
             beforeCursor: "The capital of France is", afterCursor: "", screenContext: "", maxWords: 3))
-        XCTAssertNotNil(engine.lastResult)
+        let visible = try XCTUnwrap(engine.lastResult)
+        let future = await engine.predict(.init(beforeCursor: "The capital of France is Paris and",
+            afterCursor: "", screenContext: "", speculative: true, maxWords: 1))
+        XCTAssertNotNil(future)
+        XCTAssertEqual(engine.lastResult, visible, "Lookahead must not replace the current candidates")
         let clipboardConsent = AppSettings.shared.useClipboardContext
         AppSettings.shared.useClipboardContext.toggle()
         XCTAssertNil(engine.lastResult, "A previous context result must become unavailable immediately when consent changes")

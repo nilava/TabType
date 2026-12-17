@@ -31,7 +31,19 @@ final class LlamaEngine {
 
     func cancelInFlight() { _ = models.inference.beginRequest() }
 
+    /// Return candidates with their own request. An unrelated lookahead must
+    /// never supply runner-up words for the current caret.
+    struct Prediction {
+        let text: String?
+        let words: [String]
+        let suitableForPause: Bool
+    }
+
     func complete(_ request: CompletionRequest) async -> String? {
+        await predict(request)?.text
+    }
+
+    func predict(_ request: CompletionRequest) async -> Prediction? {
         let revision = AppSettings.shared.privacyRevision
         guard let template = models.template, var options = models.decoderOptions else { return nil }
         let text = PromptAssembler(template: template, situationHeader: true).assemble(context(for: request))
@@ -70,8 +82,10 @@ final class LlamaEngine {
             cached = false
             remember(fresh, key: cacheKey)
         }
-        storedResult = result
-        resultPrivacyRevision = revision
+        if !request.speculative {
+            storedResult = result
+            resultPrivacyRevision = revision
+        }
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         // Measured on the author's own writing (867 cases from their real typing):
         // finishing a half-typed word is right far more often than guessing the
@@ -86,16 +100,25 @@ final class LlamaEngine {
         if result.followsHint && hintSupport >= 2 { threshold *= AppSettings.shared.personalization.repeatedPhraseBar }
         // Lookahead (speculative) results stay out of the statistics.
         let quiet = request.speculative
-        guard result.confidence >= threshold else {
-            if quiet { return nil }
+        let alternatives = result.alternatives.map(\.text)
+        let visible = result.confidence >= threshold
+        // A boundary can have multiple plausible words even when no single
+        // word clears the inline bar. Keep the same combined evidence bar.
+        let plausiblePair = !midWord && result.confidence >= threshold / 2 &&
+            result.confidence + (result.alternatives.first?.probability ?? 0) >= threshold
+        let prediction = Prediction(text: visible ? result.text : nil,
+                                    words: [result.text] + alternatives,
+                                    suitableForPause: visible || plausiblePair)
+        guard visible else {
+            if quiet { return prediction }
             Log.shared.debug("v2: \"\(result.text)\" below threshold (conf \(String(format: "%.2f", result.confidence)) < \(String(format: "%.2f", threshold))) \(ms)ms\(cached ? " [cached]" : "")")
             Statistics.shared.record(.belowConfidence)
-            return nil
+            return prediction
         }
-        if quiet { return result.text }
+        if quiet { return prediction }
         Statistics.shared.recordLatency(ms: ms)
         Log.shared.debug("v2: \"\(result.text)\" conf \(String(format: "%.2f", result.confidence))\(result.followsHint ? " · from your writing" : "") · \(result.promptTokens) prompt tokens · \(ms)ms\(cached ? " [cached]" : "")")
-        return result.text
+        return prediction
     }
 
     private func remember(_ result: TabTypeKit.CompletionResult, key: String) {

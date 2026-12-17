@@ -628,10 +628,20 @@ private struct DomainsPane: View {
 // MARK: - Advanced
 
 struct AdvancedSettingsView: View {
+    @ObservedObject private var picker = PickerDiagnostics.shared
+    @State private var showPickerReport = false
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
         Form {
+            Section("Word choices") {
+                DisclosureGroup("This session", isExpanded: $showPickerReport) {
+                    Text(picker.report).monospacedDigit().textSelection(.enabled).font(.caption)
+                    Button("Clear Counts") { picker.clear() }
+                }
+                Text("These local counts and wait times contain no writing and reset when you quit.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Diagnostics") {
                 Toggle("Verbose logging", isOn: $settings.verboseLog)
                 Text("Verbose logs include snippets of what you type. Keep it off unless you're reporting a bug.")

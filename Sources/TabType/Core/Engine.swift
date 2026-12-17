@@ -23,8 +23,6 @@ final class Engine {
     private let inlineCommand: InlineCommandController
     private let accessory = AccessoryButton()
     private let alternatives = AlternativesController()
-    /// The last non-speculative request, kept for word-alternatives regeneration.
-    private var lastReq: CompletionRequest?
 
     /// Fallback context buffer, used when the Accessibility API can't provide the
     /// focused field's text. Rebuilt on focus change.
@@ -263,7 +261,7 @@ final class Engine {
         lockedContext = nil
         recentInputs.removeAll()
         lastAXInput = nil
-        lastReq = nil
+        observedSelection = nil
         lastPredictedPrompt = ""
         lastPrewarmKey = nil
         inFlight = nil
@@ -353,7 +351,10 @@ final class Engine {
                 self.lastAXInput = nil
                 // Track the new app's focused element via AX notifications so we
                 // notice field changes INSTANTLY, not on the next keystroke.
-                if let newPid { self.installFocusObserver(pid: newPid) }
+                if let newPid { self.installFocusObserver(pid: newPid); self.observeFocusedField() }
+                self.cancelPicker()
+                self.observedSelection = nil
+                self.choiceSeed = nil
                 guard self.currentSuggestion != nil || self.inlineCommand.isActive else { return }
                 self.clearSuggestion()
                 self.lastPredictedPrompt = ""
@@ -361,6 +362,7 @@ final class Engine {
         }
         if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
             installFocusObserver(pid: pid)
+            observeFocusedField()
         }
         // Hide/show immediately when the Settings toggle changes — otherwise an
         // already-visible button lingers until the next app switch.
@@ -391,6 +393,10 @@ final class Engine {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { _ in
             MainActor.assumeIsolated {
+                self.cancelPicker()
+                self.observedSelection = nil
+                self.choiceSeed = nil
+                self.observeFocusedField()
                 let hadSuggestion = self.currentSuggestion != nil
                 self.dropPendingEdits()   // a click can move the caret
                 // Even without a ghost, a click can move text focus (e.g. web
@@ -452,6 +458,9 @@ final class Engine {
                 // one dropped a Tab-protected remainder mid-accept.
                 let now = AccessibilityBridge.focusedElement()
                 if let now, let before = self.observedFocus, CFEqual(now, before) { return }
+                self.cancelPicker()
+                self.observedSelection = nil
+                self.choiceSeed = nil
                 self.observedFocus = now
                 self.lockedContext = nil
                 self.observeFocusedField()
@@ -496,7 +505,7 @@ final class Engine {
             guard let self, !Task.isCancelled, self.privacyRevision == revision,
                   self.isRunning, self.settings.isEnabled, self.accessibilityTrusted() else { return }
             // Only when idle — never compete with a real prediction.
-            guard self.currentSuggestion == nil, self.buffer.isEmpty else { return }
+            guard self.currentSuggestion == nil, self.buffer.isEmpty, self.pickerTarget == nil else { return }
             let bid = AccessibilityBridge.frontmostBundleId()
             let host = AccessibilityBridge.frontmostURLHost()
             let policy = AppPolicyStore.policy(forBundleId: bid, host: host)
@@ -527,107 +536,296 @@ final class Engine {
         }
     }
 
-    /// Word alternatives: numbered list of alternative next words. Candidates:
-    /// the current suggestion's first word, the phrase memory's top continuations,
-    /// a dictionary completion (mid-word), plus one higher-temperature model
-    /// regeneration that streams in when ready.
-    private func showWordAlternatives() {
-        // A selected word: offer words that fit in its place instead.
-        let llama = router.current
-        if let element = AccessibilityBridge.focusedElement(),
-           let selection = AccessibilityBridge.selection(of: element) {
-            let word = selection.selected.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !word.isEmpty, !word.contains("\n"), word.split(separator: " ").count <= 3 {
-                showSynonyms(for: word, before: selection.before, after: selection.after, llama: llama,
-                             caretRect: AccessibilityBridge.caretRect(of: element))
-                return
+    // MARK: Word alternatives and selected-text replacements
+
+    private struct ChoiceSeed {
+        let element: AXUIElement
+        let window: AXUIElement?
+        let page: URL?
+        var before: String
+        let after: String
+        var words: [String]
+        var automatic: Bool
+    }
+    private var choiceSeed: ChoiceSeed?
+    private var pickerKeys = Set<KeyBinding>()
+    private var lastPickerPress: PickerPress?
+    private var pickerTarget: PickerTarget?
+    private var pickerAutomatic = false
+    private var pickerTask: Task<Void, Never>?
+    private var pickerTimer: DispatchWorkItem?
+    private var pickerGeneration = 0
+    private var pickerSettings: AnyCancellable?
+    private var observedSelection: PickerTarget?
+    private let pickerStats = PickerDiagnostics.shared
+    private let pickerNotice = CommandPreviewPanel()
+
+    private func cancelPicker() {
+        pickerGeneration &+= 1
+        pickerTimer?.cancel()
+        pickerTimer = nil
+        pickerTask?.cancel()
+        pickerTask = nil
+        pickerTarget = nil
+        alternatives.hide()
+        pickerNotice.hide()
+    }
+
+    private func pickerField(automatic: Bool) -> (PickerTarget, AppPolicy)? {
+        guard isRunning, settings.isEnabled, !isPaused, !inlineCommand.isActive, accessibilityTrusted(),
+              !automatic || !(PowerMonitor.shared.onBattery && settings.batteryOnDemandOnly),
+              let front = NSWorkspace.shared.frontmostApplication, let bid = front.bundleIdentifier,
+              settings.isEnabled(forBundleId: bid), (pausedApps[bid] ?? .distantPast) <= Date(),
+              let element = AccessibilityBridge.focusedElement() else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid == front.processIdentifier,
+              !AccessibilityBridge.isSecureField(element), !AccessibilityBridge.isCredentialField(element),
+              AccessibilityBridge.isTextInput(element), PickerTarget.acceptsNumbers(element),
+              let window = ContextReader.windowOf(element) else { return nil }
+        let page = AccessibilityBridge.pageURL(of: element)
+        let host = page?.host?.lowercased()
+        if let host, settings.disabledDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return nil
+        }
+        let policy = AppPolicyStore.policy(forBundleId: bid, host: host)
+        guard policy.isEnabled, allowedByChatPanelPolicy(policy, element: element, bundleId: bid) else { return nil }
+        if !policy.ignoreSizeThresholds, let frame = AccessibilityBridge.elementFrame(of: element),
+           !Self.fieldIsLargeEnough(frame) { return nil }
+        guard let range = AccessibilityBridge.selectedRange(of: element),
+              let value = AccessibilityBridge.stringValue(of: element),
+              let input = PickerText(value, range: range),
+              policy.allowsMidLine || input.after.isEmpty || !input.selected.isEmpty,
+              !policy.terminalAgentOnly || TerminalPrompt.input(before: input.before) != nil else { return nil }
+        return (PickerTarget(pid: pid, element: element, window: window, page: page, input: input), policy)
+    }
+
+    private func matchingSeed(for target: PickerTarget) -> ChoiceSeed? {
+        guard let seed = choiceSeed, CFEqual(seed.element, target.element),
+              let window = seed.window, CFEqual(window, target.window),
+              seed.page == (target.page?.host == nil ? nil : target.page),
+              target.input.matches(before: seed.before, after: seed.after, cap: expectedLimit) else { return nil }
+        return seed
+    }
+
+    /// When the writer types through an inline suggestion (or Tabs a word),
+    /// only the remaining continuation still belongs to the new prefix.
+    private func advanceChoices(by text: String, remainder: String) {
+        guard var seed = choiceSeed, !remainder.isEmpty else { choiceSeed = nil; return }
+        seed.before = String((seed.before + text).suffix(expectedLimit))
+        seed.words = [remainder]
+        seed.automatic = true
+        choiceSeed = seed
+        armAlternatives()
+    }
+
+    private func armAlternatives() {
+        guard settings.alternativesAfterDelay, let seed = choiceSeed, seed.automatic,
+              pickerTarget == nil, PickerPause.eligible(before: seed.before, suggestion: currentSuggestion) else { return }
+        pickerTimer?.cancel()
+        let edit = lastKeystrokeAt
+        let generation = pickerGeneration
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.pickerGeneration == generation, self.lastKeystrokeAt == edit,
+                  self.settings.alternativesAfterDelay else { return }
+            self.pickerTimer = nil
+            self.showWordAlternatives(automatic: true)
+        }
+        pickerTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + PickerPause.remaining(
+            delay: settings.labsDelay, elapsed: Date().timeIntervalSince(edit)), execute: timer)
+    }
+
+    private func selectionChanged() {
+        guard pickerTarget != nil || settings.synonymsAfterDelay || observedSelection != nil else { return }
+        // Most AX notifications are ordinary typing. Avoid reading the full
+        // document or walking the AX tree for each empty selection.
+        if pickerTarget == nil, observedSelection == nil,
+           let el = AccessibilityBridge.focusedElement(),
+           AccessibilityBridge.selectedRange(of: el)?.length == 0 { return }
+        let target = pickerField(automatic: pickerTarget == nil || pickerAutomatic)?.0
+        if let active = pickerTarget, target != active {
+            pickerStats.record(.stale)
+            cancelPicker()
+        }
+        let selected = target.flatMap { $0.input.selected.isEmpty ? nil : $0 }
+        guard observedSelection != selected else { return }
+        observedSelection = selected
+        guard let selected else {
+            if pickerTarget == nil { pickerTimer?.cancel(); pickerTimer = nil }
+            return
+        }
+        guard pickerTarget == nil else { return }
+        cancelPicker()
+        guard settings.synonymsAfterDelay, selected.input.canReplace(automatic: true) else { return }
+        let generation = pickerGeneration
+        let timer = DispatchWorkItem { [weak self] in
+            guard let self, self.pickerGeneration == generation, self.settings.synonymsAfterDelay else { return }
+            self.pickerTimer = nil
+            self.showWordAlternatives(automatic: true, selection: selected)
+        }
+        pickerTimer = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + settings.labsDelay, execute: timer)
+    }
+
+    private func showWordAlternatives(automatic: Bool = false, selection: PickerTarget? = nil) {
+        guard let (target, policy) = pickerField(automatic: automatic) else { return }
+        let input = target.input
+        let replacing = !input.selected.isEmpty
+        let seed = matchingSeed(for: target)
+        if automatic {
+            if let selection {
+                guard target == selection, settings.synonymsAfterDelay else { return }
+            } else {
+                guard !replacing, settings.alternativesAfterDelay, seed?.automatic == true else { return }
             }
         }
-        alternativesReplaceSelection = false
-        let caretRect = AccessibilityBridge.focusedElement()
-            .flatMap { AccessibilityBridge.caretRect(of: $0) }
-        var initial: [String] = []
-        if let suggestion = currentSuggestion,
-           let first = suggestion.split(whereSeparator: { $0 == " " || $0 == "\n" }).first {
-            initial.append(String(first))
+        cancelPicker()
+        pickerAutomatic = automatic
+        pickerTarget = target
+        pickerStats.record(automatic ? .automatic : .manual)
+        pickerStats.record(replacing ? .selected : (input.partial.isEmpty ? .boundary : .partial))
+        let requestedAt = automatic && !replacing ? lastKeystrokeAt : Date()
+        let revision = privacyRevision
+        let generation = pickerGeneration
+        let before = policy.terminalAgentOnly ? TerminalPrompt.input(before: input.before) ?? "" : input.before
+        guard replacing ? input.canReplace(automatic: automatic) : Self.shouldPredict(before) else {
+            finishEmptyPicker(automatic: automatic, message: replacing ? "Select up to three words" : "Type a little more first")
+            return
         }
-        if let result = router.current.lastResult {
-            // The decoder's runner-up first words, already scored against the context.
-            initial += result.alternatives.map { $0.text.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !initial.contains($0) }
+        observeFocusedField()
+        prewarmTask?.cancel()
+        debounceWork?.cancel()
+        scheduleToken += 1
+        router.cancelInFlight()
+        inFlight = nil
+        deferredWhileInFlight = false
+        let model = router.current
+        let space = settings.includeTrailingSpace, punctuation = settings.includeTrailingPunctuation
+        func continuations(_ words: [String]) -> [WordChoice] {
+            words.compactMap { input.continuation($0, space: space, punctuation: punctuation) }
         }
-        guard !initial.isEmpty || lastReq != nil else { return }
-        alternatives.show(candidates: initial.isEmpty ? ["…"] : initial, caretRect: caretRect)
-        let gen = alternatives.currentGeneration
-
-        // Mid-word dictionary completion joins asynchronously.
-        let partial = String(buffer.reversed().prefix { $0.isLetter }.reversed())
-        if partial.count >= 3 {
-            Task { [weak self] in
-                guard let self else { return }
-                if let word = await SpellChecker.shared.completion(
-                    for: partial, language: self.settings.autocorrectLanguage) {
-                    self.alternatives.addCandidate(String(word.dropFirst(partial.count)),
-                                                   forGeneration: gen, caretRect: caretRect)
+        if let seed {
+            presentChoices(continuations(seed.words), for: target, since: requestedAt)
+        }
+        pickerTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.pickerGeneration == generation else { return }
+            guard self.privacyRevision == revision, self.pickerField(automatic: automatic)?.0 == target else {
+                self.pickerStats.record(.stale)
+                self.cancelPicker()
+                return
+            }
+            let context = input.replacementContext
+            let cap = policy.inputContextChars ?? AppSettings.inputContextChars
+            let bid = AccessibilityBridge.frontmostBundleId()
+            let screen = self.usesScreenContext(for: policy) ? ScreenContextProvider.shared.contextText(
+                for: bid, cap: policy.screenContextCap ?? AppPolicyStore.defaultContextCap,
+                host: target.page?.host) : ""
+            var request = CompletionRequest(beforeCursor: String(before.suffix(cap)),
+                afterCursor: String(input.after.prefix(300)), screenContext: screen,
+                screenIsConversation: policy.transcriptViaAX, speculative: true, maxWords: 1)
+            self.applyWriterContext(&request, appName: NSWorkspace.shared.frontmostApplication?.localizedName, policy: policy)
+            var words = [WordChoice]()
+            if replacing {
+                let synonyms = await model.synonyms(for: context.word, before: String(context.left.suffix(cap)),
+                                                     after: String(context.right.prefix(300)), base: request)
+                words = synonyms.compactMap(input.replacement)
+            } else {
+                if seed == nil || seed?.words.count == 1 {
+                    if let result = await model.predict(request), !automatic || result.suitableForPause {
+                        words = continuations(result.words)
+                    }
+                }
+                let partial = input.partial
+                if !Task.isCancelled, partial.count >= 3, words.count < 4,
+                   let word = await SpellChecker.shared.completion(for: partial, language: self.settings.autocorrectLanguage),
+                   word.lowercased().hasPrefix(partial.lowercased()) {
+                    words += continuations([String(word.dropFirst(partial.count))])
                 }
             }
-        }
-    }
-
-    /// The open picker lists replacements for the selection (synonym mode), not
-    /// next words.
-    private var alternativesReplaceSelection = false
-
-    /// Synonym mode: words the model finds fitting in place of the selection.
-    private func showSynonyms(for word: String, before: String, after: String, llama: LlamaEngine,
-                              caretRect: CGRect?) {
-        let base = lastReq
-        let revision = privacyRevision
-        Task { [weak self] in
-            let words = await llama.synonyms(for: word, before: before, after: after, base: base)
-            guard let self, self.privacyRevision == revision else { return }
-            guard !words.isEmpty else {
-                Log.shared.debug("synonyms: none for \"\(word)\"")
+            guard !Task.isCancelled, self.pickerGeneration == generation else { return }
+            self.pickerTask = nil
+            guard self.privacyRevision == revision, self.pickerField(automatic: automatic)?.0 == target else {
+                self.pickerStats.record(.stale)
+                self.cancelPicker()
                 return
             }
-            Log.shared.debug("synonyms for \"\(word)\": \(words.joined(separator: ", "))")
-            self.alternativesReplaceSelection = true
-            self.alternatives.show(candidates: words, caretRect: caretRect)
+            self.presentChoices(words, for: target, since: requestedAt)
+            if !self.alternatives.isActive {
+                self.finishEmptyPicker(automatic: automatic,
+                    message: model.isReady ? "No matching words" : "Choose a local model in Settings")
+            }
         }
     }
 
-    /// Replace the selected text with a picked synonym (typing over a selection
-    /// replaces it natively).
-    private func replaceSelection(with word: String) {
-        alternatives.hide()
-        alternativesReplaceSelection = false
-        let insertPolicy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
-        DispatchQueue.main.async {
-            self.markEdit()
-            self.dropPendingEdits()   // text changed other than by typing
-            TextInserter.insert(word, policy: insertPolicy)
+    private func presentChoices(_ words: [WordChoice], for target: PickerTarget, since start: Date) {
+        guard !words.isEmpty else { return }
+        let first = !alternatives.isActive
+        alternatives.show(words, caretRect: AccessibilityBridge.caretRect(of: target.element))
+        if first && alternatives.isActive { pickerStats.opened(after: Date().timeIntervalSince(start)) }
+    }
+
+    private func finishEmptyPicker(automatic: Bool, message: String) {
+        pickerStats.record(.empty)
+        guard !automatic, let target = pickerTarget else { cancelPicker(); return }
+        pickerNotice.show(text: message, caretRect: AccessibilityBridge.caretRect(of: target.element))
+        let generation = pickerGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            guard let self, self.pickerGeneration == generation else { return }
+            self.cancelPicker()
         }
     }
 
-    /// Insert a chosen alternative word (accept-word bookkeeping included).
-    private func insertAlternative(_ word: String) {
-        alternatives.hide()
-        overlay.hide()
-        session.clear()
-        acceptedInCurrentText = true
-        let toInsert = word + (settings.includeTrailingSpace ? " " : "")
-        buffer += toInsert
-        Statistics.shared.recordAccepted(wordCount: 1)
-        let insertPolicy = AppPolicyStore.policy(forBundleId: AccessibilityBridge.frontmostBundleId())
-        let baselineLen = AccessibilityBridge.focusedElement()
-            .flatMap { AccessibilityBridge.textLength(of: $0) }
-        DispatchQueue.main.async {
+    private func acceptChoice(_ word: WordChoice, slot: Int, target: PickerTarget) {
+        let automatic = pickerAutomatic
+        let revision = privacyRevision
+        pickerStats.chose(slot)
+        clearSuggestion()
+        let generation = pickerGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.pickerGeneration == generation, self.privacyRevision == revision,
+                  let (now, policy) = self.pickerField(automatic: automatic), now == target else {
+                self.pickerStats.record(.stale)
+                return
+            }
+            // A pick is one transaction. Never queue a delayed second paste
+            // that could arrive after focus has moved to another field.
+            var insertPolicy = policy
+            if insertPolicy.insertion.chunkSize == -1 { insertPolicy.insertion.chunkSize = 0 }
+            let text = TextInserter.transformed(word.insert, options: insertPolicy.insertion)
+            guard let expected = target.input.applying(text) else { return }
             self.markEdit()
-            self.dropPendingEdits()   // text changed other than by typing
-            TextInserter.insert(toInsert, policy: insertPolicy)
-            self.hostBaselineLen = baselineLen
-            self.hostExpectedLen = baselineLen.map { $0 + toInsert.utf16.count }
-            self.schedulePrediction()
+            self.dropPendingEdits()
+            self.buffer = ""
+            self.lastPredictedPrompt = ""
+            TextInserter.insert(word.insert, policy: insertPolicy)
+            self.verifyChoice(target: target, expected: expected, revision: revision, generation: generation)
+        }
+    }
+
+    private func verifyChoice(target: PickerTarget, expected: PickerText, revision: PrivacyRevision,
+                              generation: Int, attempt: Int = 0) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.035 : 0.1)) { [weak self] in
+            guard let self else { return }
+            guard self.pickerGeneration == generation, self.privacyRevision == revision,
+                  let (current, _) = self.pickerField(automatic: false), current.sameDestination(as: target) else {
+                self.pickerStats.record(.unknown)
+                return
+            }
+            if current.input == expected {
+                self.pickerStats.record(.confirmed)
+                self.buffer = String(expected.before.suffix(self.expectedLimit))
+                if target.input.selected.isEmpty {
+                    self.acceptedInCurrentText = true
+                    Statistics.shared.recordAccepted(wordCount: 1)
+                    self.schedulePrediction()
+                }
+            } else if attempt < 4 {
+                self.verifyChoice(target: target, expected: expected, revision: revision,
+                                  generation: generation, attempt: attempt + 1)
+            } else {
+                self.pickerStats.record(current.input == target.input ? .failed : .unknown)
+            }
         }
     }
 
@@ -711,6 +909,8 @@ final class Engine {
         accessoryToggleObserver?.cancel()
         accessoryToggleObserver = nil
         accessory.hide()
+        pickerSettings = nil
+        fieldObserver = nil
         HotKeyCenter.shared.setActive([])
         isRunning = false
     }
@@ -718,6 +918,22 @@ final class Engine {
     // MARK: - Callback wiring
 
     private func wireCallbacks() {
+        alternatives.updateKeys = { [weak self] requested in
+            guard let self else { return [] }
+            let settings = self.settings
+            let reserved = [settings.toggleKey, settings.forceActivateKey, settings.appPauseKey,
+                            settings.wordAlternativesKey, settings.acceptWordKey, settings.acceptAllKey,
+                            settings.dismissKey].filter { $0 != .escape }
+            self.pickerKeys = requested.subtracting(reserved)
+            if self.pickerKeys != requested { self.pickerStats.record(.conflict) }
+            self.refreshHotKeys()
+            return self.pickerKeys.filter { HotKeyCenter.shared.isRegistered(keyCode: Int64($0.keyCode), flags: []) }
+        }
+        pickerSettings = settings.$alternativesAfterDelay.combineLatest(settings.$synonymsAfterDelay, settings.$labsDelay)
+            .dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+                self?.cancelPicker()
+                self?.observedSelection = nil
+            }
         accessory.onClick = {
             NotificationCenter.default.post(name: .tabTypeOpenSettings, object: nil)
         }
@@ -736,15 +952,22 @@ final class Engine {
                 return self.handleControlKey(keyCode: keyCode, flags: flags)
             }
         }
-        monitor.isHotKey = { keyCode, flags in
-            MainActor.assumeIsolated { self.isHotKeyManaged(keyCode: keyCode, flags: flags) }
+        monitor.isHotKey = { keyCode, flags, timestamp in
+            MainActor.assumeIsolated {
+                if let press = self.lastPickerPress {
+                    self.lastPickerPress = nil
+                    if press.covers(keyCode: keyCode, flags: flags, timestamp: timestamp) { return true }
+                }
+                return self.isHotKeyManaged(keyCode: keyCode, flags: flags)
+            }
         }
         HotKeyCenter.shared.onPress = { binding in self.handleHotKey(binding) }
         HotKeyCenter.shared.onConflict = { binding in
+            if self.pickerKeys.contains(binding) { self.pickerStats.record(.conflict); return }
             // Say so once instead of failing silently: without its hotkey TabType
             // can't act on that key.
             let window = AccessibilityBridge.focusedElement().flatMap { ContextReader.windowRect(of: $0) }
-            self.overlay.showHUD(text: "\(binding.displayString) is used by another app's shortcut — choose another key in TabType Settings ▸ Shortcuts",
+            self.overlay.showHUD(text: "\(binding.displayString) is used by another app's shortcut — choose another key in KeyTypist Settings ▸ Shortcuts",
                                  windowRect: window)
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
                 guard let self, self.currentSuggestion == nil else { return }
@@ -778,9 +1001,7 @@ final class Engine {
             keys.insert(KeyBinding(keyCode: 126, modifiers: 0))   // ↑ / ↓ in the emoji picker
             keys.insert(KeyBinding(keyCode: 125, modifiers: 0))
         }
-        if alternatives.isActive {
-            for code in [18, 19, 20, 21, 53] { keys.insert(KeyBinding(keyCode: code, modifiers: 0)) }
-        }
+        keys.formUnion(pickerKeys)
         return keys
     }
 
@@ -801,7 +1022,7 @@ final class Engine {
     /// A hotkey fired: act on it, or hand the key back to the app untouched.
     private func handleHotKey(_ binding: KeyBinding) {
         let flags = CGEventFlags(rawValue: binding.modifiers)
-        let decision = handleControlKey(keyCode: Int64(binding.keyCode), flags: flags)
+        let decision = handleControlKey(keyCode: Int64(binding.keyCode), flags: flags, hotKey: true)
         switch decision {
         case .swallow:
             break
@@ -816,22 +1037,23 @@ final class Engine {
     }
 
     /// Map a keydown against configured shortcut bindings and navigation keys.
-    private func handleControlKey(keyCode: Int64, flags: CGEventFlags) -> ControlDecision {
-        // Word-alternatives panel intercepts digits/Escape while open.
-        if alternatives.isActive {
-            let digitKeys: [Int64: Int] = [18: 1, 19: 2, 20: 3, 21: 4]   // 1-4 row keys
-            if let index = digitKeys[keyCode], let word = alternatives.candidate(at: index) {
-                if alternativesReplaceSelection {
-                    replaceSelection(with: word)
-                } else {
-                    insertAlternative(word)
-                }
-                return .swallow
+    private func handleControlKey(keyCode: Int64, flags: CGEventFlags, hotKey: Bool = false) -> ControlDecision {
+        if let target = pickerTarget,
+           let choice = alternatives.choice(code: keyCode, flags: flags, hotKey: hotKey) {
+            guard pickerField(automatic: pickerAutomatic)?.0 == target else {
+                pickerStats.record(.stale)
+                cancelPicker()
+                return .passthrough
             }
-            alternatives.hide()
-            if keyCode == 53 { return .swallow }   // Esc: just close
-            // Any other key closes the panel and proceeds normally.
+            lastPickerPress = PickerPress(binding: AlternativesController.digits[choice.slot - 1],
+                                          handledAt: DispatchTime.now().uptimeNanoseconds)
+            acceptChoice(choice.word, slot: choice.slot, target: target)
+            return .swallow
         }
+        let wasPicking = pickerTarget != nil
+        if wasPicking { pickerStats.record(alternatives.isActive ? .dismissed : .cancelled) }
+        cancelPicker()
+        if wasPicking && KeyBinding.escape.matches(keyCode: keyCode, flags: flags) { return .swallow }
         if settings.wordAlternativesKey.matches(keyCode: keyCode, flags: flags) {
             showWordAlternatives()
             return .swallow
@@ -1009,6 +1231,8 @@ final class Engine {
         if !isDeletion, currentSuggestion != nil, let remainder = session.typeThrough(chars) {
             // Move the ghost past the typed characters right away (their width in
             // the field's font); the settled caret then confirms the position.
+            pickerStats.record(.typedThrough)
+            advanceChoices(by: chars, remainder: remainder)
             if !overlay.advance(typed: chars, remainder: remainder) { overlay.hide() }
             presentWhenSettled(suggestion: remainder, isNewSuggestion: false, allowWrap: shownAllowWrap)
             return
@@ -1044,6 +1268,7 @@ final class Engine {
             }
         }
 
+        if settings.synonymsAfterDelay { observeFocusedField() }
         guard router.current.isReady else { return }
 
         // The pre-keystroke text length, read in the tap (see `beforeEditDelivered`).
@@ -1244,42 +1469,6 @@ final class Engine {
 
     // MARK: - Labs: pickers after a pause
 
-    private var labsTimer: DispatchWorkItem?
-
-    /// "Show alternative suggestions after a pause": the picker opens by itself
-    /// when the user leaves a suggestion up without typing.
-    private func scheduleAlternativesAfterPause(for suggestion: String) {
-        guard settings.alternativesAfterDelay else { return }
-        labsTimer?.cancel()
-        let typedAt = lastKeystrokeAt
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.currentSuggestion == suggestion, self.lastKeystrokeAt == typedAt,
-                  !self.alternatives.isActive else { return }
-            self.showWordAlternatives()
-        }
-        labsTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + settings.labsDelay, execute: work)
-    }
-
-    /// "Suggest synonyms for a selected word after a pause": the field reported a
-    /// selection change; offer synonyms if one word stays selected.
-    private func selectionChanged() {
-        guard settings.synonymsAfterDelay, let element = AccessibilityBridge.focusedElement(),
-              let selection = AccessibilityBridge.selection(of: element) else { return }
-        let word = selection.selected.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (2...40).contains(word.count), !word.contains(" "), !word.contains("\n") else { return }
-        labsTimer?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.alternatives.isActive,
-                  let el = AccessibilityBridge.focusedElement(),
-                  AccessibilityBridge.selection(of: el)?.selected.trimmingCharacters(in: .whitespacesAndNewlines) == word
-            else { return }
-            self.showWordAlternatives()
-        }
-        labsTimer = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + settings.labsDelay, execute: work)
-    }
-
     /// Watch the focused field's own notifications (re-created when focus moves).
     private func observeFocusedField() {
         guard let element = AccessibilityBridge.focusedElement() else { fieldObserver = nil; return }
@@ -1435,6 +1624,9 @@ final class Engine {
     }
 
     private func runPrediction() {
+        guard isRunning, settings.isEnabled, pickerTarget == nil, !isPaused,
+              let field = AccessibilityBridge.focusedElement(),
+              !AccessibilityBridge.isSecureField(field), !AccessibilityBridge.isCredentialField(field) else { return }
         let front = NSWorkspace.shared.frontmostApplication
         let frontApp = front?.localizedName
         let bundleId = front?.bundleIdentifier
@@ -1647,13 +1839,14 @@ final class Engine {
         req.windowTitle = ctx.windowTitle
         req.fieldPlaceholder = ctx.placeholder
         req.learnsFromWriting = bundleId.map { learnsFromWriting($0, host: host) } ?? false
-        lastReq = req   // word-alternatives regeneration basis
         Log.shared.debug("predict app=\(bundleId ?? "?") engine=\(engine.displayName) focused=\(ctx.focused != nil) screenCtx=\(screenContext.count) inputTail=\"\(String(ctx.input.suffix(40)))\"")
         let startedAt = DispatchTime.now()
         let revision = privacyRevision
+        let token = scheduleToken
+        let page = host == nil ? nil : ctx.focused.flatMap(AccessibilityBridge.pageURL)
 
         Task { [weak self] in
-            guard let self, self.privacyRevision == revision else { return }
+            guard let self, self.privacyRevision == revision, self.scheduleToken == token else { return }
             // Completing a misspelling is never what the user wants — skip the
             // generation while the word being typed looks like a typo (opt-out via
             // Settings ▸ Text Tools). Like Cotypist, only the CURRENT word counts:
@@ -1671,16 +1864,20 @@ final class Engine {
                     return
                 }
             }
-            guard self.privacyRevision == revision else { return }
+            guard self.privacyRevision == revision, self.isRunning, self.scheduleToken == token,
+                  self.pickerTarget == nil else { return }
             Statistics.shared.record(.requested)
             self.inFlightCounter += 1
             let id = self.inFlightCounter
             self.inFlight = (ctx.input, id)
-            let raw = await engine.complete(req)
+            let result = await engine.predict(req)
             guard self.privacyRevision == revision else { return }
-            if self.inFlight?.id == id { self.inFlight = nil }
+            guard self.inFlight?.id == id else { return }
+            self.inFlight = nil
+            guard self.pickerTarget == nil, self.isRunning else { return }
             await self.handlePredictionResult(
-                raw: raw, req: req, ctxInput: ctx.input, policy: policy, startedAt: startedAt, revision: revision)
+                result: result, requestedElement: ctx.focused, window: ctx.window, page: page,
+                req: req, ctxInput: ctx.input, policy: policy, startedAt: startedAt, revision: revision)
             // Typing that waited on this generation: if the splice didn't produce
             // a ghost, predict for what's in the field now.
             if self.deferredWhileInFlight, self.inFlight == nil {
@@ -1737,15 +1934,24 @@ final class Engine {
     /// Post-processing for a finished suggestion (already exact insertion text):
     /// after-cursor duplicate trim, staleness/remainder/repeat checks via the
     /// session, then presentation.
-    private func handlePredictionResult(raw: String?, req: CompletionRequest, ctxInput: String,
+    private func handlePredictionResult(result: LlamaEngine.Prediction?, requestedElement: AXUIElement?,
+                                        window: AXUIElement?, page: URL?, req: CompletionRequest, ctxInput: String,
                                         policy: AppPolicy, startedAt: DispatchTime, revision: PrivacyRevision) async {
-        guard privacyRevision == revision else { return }
+        guard privacyRevision == revision, let requestedElement,
+              let focused = AccessibilityBridge.focusedElement(), CFEqual(focused, requestedElement) else { return }
+        let raw = result?.text
         let elapsedMs = (DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000
         if settings.verboseLog {
             Log.shared.debug("predict raw model output (pre-post-processing): \(raw.map { "\"\($0)\"" } ?? "nil")")
         }
         // nil: superseded by newer input, below the confidence bar, or nothing likely.
         guard let raw, !raw.isEmpty else {
+            if let result, result.suitableForPause, currentSuggestion == nil {
+                choiceSeed = ChoiceSeed(element: requestedElement, window: window, page: page,
+                                        before: ctxInput, after: req.afterCursor,
+                                        words: result.words, automatic: true)
+                armAlternatives()
+            }
             Log.shared.debug("predict -> (no suggestion) (\(elapsedMs)ms)")
             return
         }
@@ -1817,7 +2023,11 @@ final class Engine {
         // typing pause and reads the caret THEN (mid-burst reads are stale).
         presentWhenSettled(suggestion: suggestion, isNewSuggestion: true, allowWrap: allowWrap)
         startLookahead(after: suggestion, input: requestedInput, request: req)
-        scheduleAlternativesAfterPause(for: suggestion)
+        let runners = requestedInput == ctxInput ? Array(result?.words.dropFirst() ?? []) : []
+        choiceSeed = ChoiceSeed(element: requestedElement, window: window, page: page,
+                                        before: requestedInput, after: req.afterCursor,
+                                words: [suggestion] + runners, automatic: true)
+        armAlternatives()
     }
 
     /// Compute the continuation of `input + suggestion` while `suggestion` is shown.
@@ -1832,6 +2042,8 @@ final class Engine {
         let revision = privacyRevision
         Task { [weak self] in
             guard let self, self.privacyRevision == revision else { return }
+            guard self.pickerTarget == nil, self.lookahead?.input == entry.input,
+                  self.currentSuggestion == suggestion else { return }
             let text = await engine.complete(ahead)
             guard self.privacyRevision == revision, self.lookahead?.input == entry.input,
                   self.lookahead?.after == suggestion else { return }
@@ -2176,6 +2388,8 @@ final class Engine {
             self.recordKeystroke(chars: TextInserter.transformed(toInsert, options: insertPolicy.insertion),
                                  isDeletion: false, at: Engine.uptimeNow())
             TextInserter.insert(toInsert, policy: insertPolicy)
+            self.advanceChoices(by: TextInserter.transformed(toInsert, options: insertPolicy.insertion),
+                                remainder: shownNext)
             if let next {
                 // Re-anchor at the settled caret — unless more Tabs already moved on.
                 guard self.currentSuggestion == next else { return }
@@ -2246,10 +2460,15 @@ final class Engine {
         if currentSuggestion != nil { Log.shared.debug("suggestion cleared (\(caller):\(line))") }
         debounceWork?.cancel()
         scheduleToken += 1   // invalidate any in-flight host-publish poll
-        if !keepGeneration { router.cancelInFlight() }
+        if !keepGeneration {
+            router.cancelInFlight()
+            inFlight = nil
+            deferredWhileInFlight = false
+        }
+        cancelPicker()
+        choiceSeed = nil
         session.clear()
         hostExpectedLen = nil
-        alternatives.hide()
         overlay.hide()
     }
 }
